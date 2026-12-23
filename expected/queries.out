@@ -127,6 +127,26 @@ SELECT count(*) = 0 as test FROM pg_wait_sampling_pid WHERE event = 'PgSleep' AN
  t
 (1 row)
 
+-- Check that idle processes are counted again after reset, although their wait
+-- event hasn't changed.
+SELECT pg_sleep(0.5);
+ pg_sleep 
+----------
+ 
+(1 row)
+
+SELECT count(*) > 0 as test FROM pg_wait_sampling_instance WHERE event_type = 'Activity';
+ test 
+------
+ t
+(1 row)
+
+SELECT count(*) > 0 as test FROM pg_wait_sampling_pid WHERE event_type = 'Activity';
+ test 
+------
+ t
+(1 row)
+
 -- Check that entries of a disconnected process are removed.
 SELECT pg_sleep(0.5);
  pg_sleep 

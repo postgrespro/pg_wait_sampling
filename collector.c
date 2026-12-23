@@ -36,6 +36,14 @@ typedef struct
 	uint32	   *events;
 	int			nevents;
 	int			maxevents;
+
+	/*
+	 * Entries updated by the previous sample of this slot. Most backends keep
+	 * waiting on the same event, so we can usually avoid the hash lookups.
+	 * Must be cleared whenever the entries are removed.
+	 */
+	InstanceItem *instance_item;
+	PidItem    *pid_item;
 } ProcSlotTracker;
 
 static volatile sig_atomic_t shutdown_requested = false;
@@ -181,6 +189,9 @@ evict_slot_pid(HTAB *pid_hash, ProcSlotTracker *slot)
 {
 	int			k;
 
+	/* The cached entry is about to be removed */
+	slot->pid_item = NULL;
+
 	if (slot->pid == 0)
 		return;
 
@@ -206,6 +217,10 @@ prune_disconnected_pids(HTAB *pid_hash, ProcSlotTracker *slots)
 {
 	int			i;
 
+	/* Nothing to evict, e.g. when collect_pid is disabled */
+	if (hash_get_num_entries(pid_hash) == 0)
+		return;
+
 	for (i = 0; i < ProcGlobal->allProcCount; i++)
 	{
 		PGPROC	   *proc = &ProcGlobal->allProcs[i];
@@ -228,7 +243,20 @@ reset_slot_trackers(ProcSlotTracker *slots)
 	{
 		slots[i].pid = 0;
 		slots[i].nevents = 0;
+		slots[i].pid_item = NULL;
 	}
+}
+
+/*
+ * Forget cached instance_hash entries when instance_hash is cleared.
+ */
+static void
+reset_slot_instance_items(ProcSlotTracker *slots)
+{
+	int			i;
+
+	for (i = 0; i < ProcGlobal->allProcCount; i++)
+		slots[i].instance_item = NULL;
 }
 
 /*
@@ -306,12 +334,19 @@ probe_waits(History *observations, HTAB *profile_hash,
 		/* Write to aggregated instance-level hash if enabled */
 		if (write_instance)
 		{
-			InstanceItem *instItem;
-			bool		found;
+			InstanceItem *instItem = slots[i].instance_item;
+			bool		found = true;
 
-			instItem = (InstanceItem *) hash_search(instance_hash,
-													&item.wait_event_info,
-													HASH_ENTER, &found);
+			/* Look the entry up only if the wait event has changed */
+			if (instItem == NULL ||
+				instItem->wait_event_info != item.wait_event_info)
+			{
+				instItem = (InstanceItem *) hash_search(instance_hash,
+														&item.wait_event_info,
+														HASH_ENTER, &found);
+				slots[i].instance_item = instItem;
+			}
+
 			if (found)
 			{
 				instItem->count++;
@@ -328,15 +363,23 @@ probe_waits(History *observations, HTAB *profile_hash,
 		/* Write to aggregated pid-level hash if enabled */
 		if (write_pid)
 		{
-			PidKey		pidKey;
-			PidItem	   *pidItem;
-			bool		found;
+			PidItem	   *pidItem = slots[i].pid_item;
+			bool		found = true;
 
-			pidKey.pid = item.pid;
-			pidKey.wait_event_info = item.wait_event_info;
+			/* Look the entry up only if the pid or wait event has changed */
+			if (pidItem == NULL ||
+				pidItem->key.pid != item.pid ||
+				pidItem->key.wait_event_info != item.wait_event_info)
+			{
+				PidKey		pidKey;
 
-			pidItem = (PidItem *) hash_search(pid_hash, &pidKey,
-											  HASH_ENTER, &found);
+				pidKey.pid = item.pid;
+				pidKey.wait_event_info = item.wait_event_info;
+
+				pidItem = (PidItem *) hash_search(pid_hash, &pidKey,
+												  HASH_ENTER, &found);
+			}
+
 			if (found)
 			{
 				pidItem->count++;
@@ -357,6 +400,9 @@ probe_waits(History *observations, HTAB *profile_hash,
 				record_slot_event(&slots[i], item.pid, item.wait_event_info,
 								  collector_context);
 			}
+
+			/* Set it last, as evict_slot_pid() above clears it */
+			slots[i].pid_item = pidItem;
 		}
 	}
 	LWLockRelease(ProcArrayLock);
@@ -628,6 +674,7 @@ pgws_collector_main(Datum main_arg)
 			{
 				hash_destroy(instance_hash);
 				instance_hash = make_instance_hash();
+				reset_slot_instance_items(slots);
 			}
 			if (!pgws_collectPid && hash_get_num_entries(pid_hash) > 0)
 			{
@@ -755,6 +802,7 @@ pgws_collector_main(Datum main_arg)
 						case INSTANCE_RESET:
 							hash_destroy(instance_hash);
 							instance_hash = make_instance_hash();
+							reset_slot_instance_items(slots);
 							send_empty(mqh);
 							break;
 						case PID_RESET:
