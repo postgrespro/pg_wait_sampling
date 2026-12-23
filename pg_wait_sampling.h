@@ -31,6 +31,30 @@ typedef struct
 
 typedef struct
 {
+	uint32		wait_event_info;
+	uint32		padding;
+	uint64		count;
+	uint64		est_wait_time_ms;
+} InstanceItem;
+
+typedef struct
+{
+	int			pid;
+	uint32		wait_event_info;
+} PidKey;
+
+StaticAssertDecl(sizeof(PidKey) == sizeof(int) + sizeof(uint32),
+				 "PidKey must not contain padding");
+
+typedef struct
+{
+	PidKey		key;
+	uint64		count;
+	uint64		est_wait_time_ms;
+} PidItem;
+
+typedef struct
+{
 	int			pid;
 	uint32		wait_event_info;
 	uint64		queryId;
@@ -50,7 +74,11 @@ typedef enum
 	NO_REQUEST,
 	HISTORY_REQUEST,
 	PROFILE_REQUEST,
-	PROFILE_RESET
+	PROFILE_RESET,
+	INSTANCE_REQUEST,
+	INSTANCE_RESET,
+	PID_REQUEST,
+	PID_RESET
 } SHMRequest;
 
 typedef struct
@@ -66,6 +94,8 @@ extern int	pgws_profilePeriod;
 extern bool pgws_profilePid;
 extern int	pgws_profileQueries;
 extern bool pgws_sampleCpu;
+extern bool pgws_collectInstance;
+extern bool pgws_collectPid;
 
 /* pg_wait_sampling.c */
 extern CollectorShmqHeader *pgws_collector_hdr;

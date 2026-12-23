@@ -134,17 +134,60 @@ in-memory hash table.
 
 `pg_wait_sampling_reset_profile()` function resets the profile.
 
+`pg_wait_sampling_instance` view – server-wide aggregated wait event statistics
+(independent of `pid` and `queryid`), designed for low-overhead polling and
+delta calculations by monitoring tools. Not cleared by `pg_wait_sampling_reset_profile()`.
+
+| Column name      | Column type |                 Description                  |
+| ---------------- | ----------- | -------------------------------------------- |
+| event_type       | text        | Name of wait event type                      |
+| event            | text        | Name of wait event                           |
+| count            | int8        | Cumulative count of samples                  |
+| est_wait_time_ms | int8        | Estimated wait time in milliseconds          |
+
+`pg_wait_sampling_reset_instance()` function resets `pg_wait_sampling_instance`
+(granted to `pg_monitor` by default). `SELECT` privileges on `pg_wait_sampling_instance`
+are granted to `PUBLIC` and `pg_monitor`.
+
+`pg_wait_sampling_pid` view – per-process aggregated wait event statistics
+(independent of `queryid`). Entries for a `pid` are automatically removed when
+the process disconnects. Not cleared by `pg_wait_sampling_reset_profile()`.
+
+| Column name      | Column type |                 Description                  |
+| ---------------- | ----------- | -------------------------------------------- |
+| pid              | int4        | Id of process                                |
+| event_type       | text        | Name of wait event type                      |
+| event            | text        | Name of wait event                           |
+| count            | int8        | Cumulative count of samples                  |
+| est_wait_time_ms | int8        | Estimated wait time in milliseconds          |
+
+`pg_wait_sampling_reset_pid()` function resets `pg_wait_sampling_pid`
+(granted to `pg_monitor` by default). `SELECT` privileges on `pg_wait_sampling_pid`
+are granted to `PUBLIC` and `pg_monitor`.
+
+In both views `est_wait_time_ms` is the sum of the time covered by each sample.
+It includes the periods skipped when the collector was late, so it can be more
+than `count` multiplied by `pg_wait_sampling.profile_period`. When
+`pg_wait_sampling.sample_cpu` is enabled (the default), time spent on CPU is
+counted too, in rows where `event_type` and `event` are NULL. Exclude these rows
+to get wait time only.
+
+Disabling `pg_wait_sampling.collect_instance` or `pg_wait_sampling.collect_pid`
+clears the corresponding view.
+
 The work of wait event statistics collector worker is controlled by following
 GUCs.
 
-| Parameter name                   | Data type | Description                                 | Default value |
-|----------------------------------| --------- |---------------------------------------------|--------------:|
-| pg_wait_sampling.history_size    | int4      | Size of history in-memory ring buffer       |          5000 |
-| pg_wait_sampling.history_period  | int4      | Period for history sampling in milliseconds |            10 |
-| pg_wait_sampling.profile_period  | int4      | Period for profile sampling in milliseconds |            10 |
-| pg_wait_sampling.profile_pid     | bool      | Whether profile should be per pid           |          true |
-| pg_wait_sampling.profile_queries | enum      | Whether profile should be per query         |           top |
-| pg_wait_sampling.sample_cpu      | bool      | Whether on CPU backends should be sampled   |          true |
+| Parameter name                    | Data type | Description                                                   | Default value |
+|-----------------------------------| --------- |---------------------------------------------------------------|--------------:|
+| pg_wait_sampling.history_size     | int4      | Size of history in-memory ring buffer                         |          5000 |
+| pg_wait_sampling.history_period   | int4      | Period for history sampling in milliseconds                   |            10 |
+| pg_wait_sampling.profile_period   | int4      | Period for profile sampling in milliseconds                   |            10 |
+| pg_wait_sampling.profile_pid      | bool      | Whether profile should be per pid                             |          true |
+| pg_wait_sampling.profile_queries  | enum      | Whether profile should be per query                           |           top |
+| pg_wait_sampling.sample_cpu       | bool      | Whether on CPU backends should be sampled                     |          true |
+| pg_wait_sampling.collect_instance | bool      | Whether aggregated instance-level waits should be collected   |          true |
+| pg_wait_sampling.collect_pid      | bool      | Whether aggregated per-pid waits should be collected          |          true |
 
 If `pg_wait_sampling.profile_pid` is set to false, sampling profile wouldn't be
 collected in per-process manner.  In this case the value of pid could would

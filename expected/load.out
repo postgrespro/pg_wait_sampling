@@ -28,4 +28,45 @@ View "public.pg_wait_sampling_profile"
  queryid    | bigint  | 
  count      | bigint  | 
 
+\d pg_wait_sampling_instance
+View "public.pg_wait_sampling_instance"
+      Column      |  Type  | Modifiers 
+------------------+--------+-----------
+ event_type       | text   | 
+ event            | text   | 
+ count            | bigint | 
+ est_wait_time_ms | bigint | 
+
+\d pg_wait_sampling_pid
+   View "public.pg_wait_sampling_pid"
+      Column      |  Type   | Modifiers 
+------------------+---------+-----------
+ pid              | integer | 
+ event_type       | text    | 
+ event            | text    | 
+ count            | bigint  | 
+ est_wait_time_ms | bigint  | 
+
+DROP EXTENSION pg_wait_sampling;
+CREATE EXTENSION pg_wait_sampling VERSION '1.1';
+ALTER EXTENSION pg_wait_sampling UPDATE TO '1.2';
+\d pg_wait_sampling_instance
+View "public.pg_wait_sampling_instance"
+      Column      |  Type  | Modifiers 
+------------------+--------+-----------
+ event_type       | text   | 
+ event            | text   | 
+ count            | bigint | 
+ est_wait_time_ms | bigint | 
+
+\d pg_wait_sampling_pid
+   View "public.pg_wait_sampling_pid"
+      Column      |  Type   | Modifiers 
+------------------+---------+-----------
+ pid              | integer | 
+ event_type       | text    | 
+ event            | text    | 
+ count            | bigint  | 
+ est_wait_time_ms | bigint  | 
+
 DROP EXTENSION pg_wait_sampling;

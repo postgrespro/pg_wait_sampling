@@ -30,6 +30,14 @@
 #include "utils/resowner.h"
 #include "utils/timestamp.h"
 
+typedef struct
+{
+	int			pid;
+	uint32	   *events;
+	int			nevents;
+	int			maxevents;
+} ProcSlotTracker;
+
 static volatile sig_atomic_t shutdown_requested = false;
 
 static void handle_sigterm(SIGNAL_ARGS);
@@ -142,15 +150,105 @@ get_next_observation(History *observations)
 }
 
 /*
+ * Record a newly observed wait_event_info for an active PGPROC slot so all of
+ * its pid_hash entries can be removed in O(events) when the backend exits.
+ */
+static void
+record_slot_event(ProcSlotTracker *slot, int pid, uint32 wait_event_info,
+				  MemoryContext ctx)
+{
+	slot->pid = pid;
+	if (slot->nevents >= slot->maxevents)
+	{
+		int			new_max = (slot->maxevents == 0) ? 16 : slot->maxevents * 2;
+
+		if (slot->events == NULL)
+			slot->events = (uint32 *) MemoryContextAlloc(ctx,
+														 sizeof(uint32) * new_max);
+		else
+			slot->events = (uint32 *) repalloc(slot->events,
+											   sizeof(uint32) * new_max);
+		slot->maxevents = new_max;
+	}
+	slot->events[slot->nevents++] = wait_event_info;
+}
+
+/*
+ * Remove all pid_hash entries belonging to the PID previously tracked in slot.
+ */
+static void
+evict_slot_pid(HTAB *pid_hash, ProcSlotTracker *slot)
+{
+	int			k;
+
+	if (slot->pid == 0)
+		return;
+
+	for (k = 0; k < slot->nevents; k++)
+	{
+		PidKey		key;
+
+		key.pid = slot->pid;
+		key.wait_event_info = slot->events[k];
+		hash_search(pid_hash, &key, HASH_REMOVE, NULL);
+	}
+
+	slot->pid = 0;
+	slot->nevents = 0;
+}
+
+/*
+ * Evict any PIDs whose PGPROC slot has disconnected or been reused by another
+ * backend. Caller must hold ProcArrayLock (at least LW_SHARED).
+ */
+static void
+prune_disconnected_pids(HTAB *pid_hash, ProcSlotTracker *slots)
+{
+	int			i;
+
+	for (i = 0; i < ProcGlobal->allProcCount; i++)
+	{
+		PGPROC	   *proc = &ProcGlobal->allProcs[i];
+		bool		proc_alive = (proc->pid != 0 && proc->procLatch.owner_pid != 0);
+
+		if (slots[i].pid != 0 && (!proc_alive || slots[i].pid != proc->pid))
+			evict_slot_pid(pid_hash, &slots[i]);
+	}
+}
+
+/*
+ * Reset all per-slot event trackers when pid_hash is cleared.
+ */
+static void
+reset_slot_trackers(ProcSlotTracker *slots)
+{
+	int			i;
+
+	for (i = 0; i < ProcGlobal->allProcCount; i++)
+	{
+		slots[i].pid = 0;
+		slots[i].nevents = 0;
+	}
+}
+
+/*
  * Read current waits from backends and write them to history array
- * and/or profile hash.
+ * and/or profile, instance, and pid hash tables.
+ *
+ * sample_period_ms is the time covered by this profile sample. It is more than
+ * one profile_period when the collector was late and some samples were skipped.
  */
 static void
 probe_waits(History *observations, HTAB *profile_hash,
-			bool write_history, bool write_profile, bool profile_pid)
+			HTAB *instance_hash, HTAB *pid_hash,
+			ProcSlotTracker *slots, MemoryContext collector_context,
+			bool write_history, bool write_profile, bool profile_pid,
+			uint64 sample_period_ms)
 {
 	int			i,
 				newSize;
+	bool		write_instance = write_profile && pgws_collectInstance;
+	bool		write_pid = write_profile && pgws_collectPid;
 	TimestampTz ts = GetCurrentTimestamp();
 
 	/* Realloc waits history if needed */
@@ -160,6 +258,10 @@ probe_waits(History *observations, HTAB *profile_hash,
 
 	/* Iterate PGPROCs under shared lock */
 	LWLockAcquire(ProcArrayLock, LW_SHARED);
+
+	/* Evict exited or replaced PIDs before recording new samples */
+	prune_disconnected_pids(pid_hash, slots);
+
 	for (i = 0; i < ProcGlobal->allProcCount; i++)
 	{
 		HistoryItem item,
@@ -188,15 +290,73 @@ probe_waits(History *observations, HTAB *profile_hash,
 		{
 			ProfileItem *profileItem;
 			bool		found;
+			HistoryItem profileKey = item;
 
 			if (!profile_pid)
-				item.pid = 0;
+				profileKey.pid = 0;
 
-			profileItem = (ProfileItem *) hash_search(profile_hash, &item, HASH_ENTER, &found);
+			profileItem = (ProfileItem *) hash_search(profile_hash, &profileKey,
+													  HASH_ENTER, &found);
 			if (found)
 				profileItem->count++;
 			else
 				profileItem->count = 1;
+		}
+
+		/* Write to aggregated instance-level hash if enabled */
+		if (write_instance)
+		{
+			InstanceItem *instItem;
+			bool		found;
+
+			instItem = (InstanceItem *) hash_search(instance_hash,
+													&item.wait_event_info,
+													HASH_ENTER, &found);
+			if (found)
+			{
+				instItem->count++;
+				instItem->est_wait_time_ms += sample_period_ms;
+			}
+			else
+			{
+				instItem->padding = 0;
+				instItem->count = 1;
+				instItem->est_wait_time_ms = sample_period_ms;
+			}
+		}
+
+		/* Write to aggregated pid-level hash if enabled */
+		if (write_pid)
+		{
+			PidKey		pidKey;
+			PidItem	   *pidItem;
+			bool		found;
+
+			pidKey.pid = item.pid;
+			pidKey.wait_event_info = item.wait_event_info;
+
+			pidItem = (PidItem *) hash_search(pid_hash, &pidKey,
+											  HASH_ENTER, &found);
+			if (found)
+			{
+				pidItem->count++;
+				pidItem->est_wait_time_ms += sample_period_ms;
+			}
+			else
+			{
+				pidItem->count = 1;
+				pidItem->est_wait_time_ms = sample_period_ms;
+
+				/*
+				 * The slot could have been reused since the pruning above, as
+				 * process startup doesn't take ProcArrayLock. Evict the old
+				 * pid now, otherwise we would lose track of its entries.
+				 */
+				if (slots[i].pid != 0 && slots[i].pid != item.pid)
+					evict_slot_pid(pid_hash, &slots[i]);
+				record_slot_event(&slots[i], item.pid, item.wait_event_info,
+								  collector_context);
+			}
 		}
 	}
 	LWLockRelease(ProcArrayLock);
@@ -218,7 +378,8 @@ send_history(History *observations, shm_mq_handle *mqh)
 		count = observations->index;
 
 	/* Send array size first since receive_array expects this */
-	mq_result = shm_mq_send_compat(mqh, sizeof(count), &count, false, true);
+	mq_result = shm_mq_send_compat(mqh, sizeof(count), &count, false,
+								   (count == 0));
 	if (mq_result == SHM_MQ_DETACHED)
 	{
 		ereport(WARNING,
@@ -232,7 +393,7 @@ send_history(History *observations, shm_mq_handle *mqh)
 									   sizeof(HistoryItem),
 									   &observations->items[i],
 									   false,
-									   true);
+									   (i + 1 == count));
 		if (mq_result == SHM_MQ_DETACHED)
 		{
 			ereport(WARNING,
@@ -244,18 +405,20 @@ send_history(History *observations, shm_mq_handle *mqh)
 }
 
 /*
- * Send profile to shared memory queue.
+ * Send all entries of a hash table to shared memory queue.
  */
 static void
-send_profile(HTAB *profile_hash, shm_mq_handle *mqh)
+send_htab(HTAB *htab, Size item_size, shm_mq_handle *mqh)
 {
 	HASH_SEQ_STATUS scan_status;
-	ProfileItem *item;
-	Size		count = hash_get_num_entries(profile_hash);
+	void	   *item;
+	Size		count = hash_get_num_entries(htab);
+	Size		sent = 0;
 	shm_mq_result mq_result;
 
 	/* Send array size first since receive_array expects this */
-	mq_result = shm_mq_send_compat(mqh, sizeof(count), &count, false, true);
+	mq_result = shm_mq_send_compat(mqh, sizeof(count), &count, false,
+								   (count == 0));
 	if (mq_result == SHM_MQ_DETACHED)
 	{
 		ereport(WARNING,
@@ -263,11 +426,16 @@ send_profile(HTAB *profile_hash, shm_mq_handle *mqh)
 						"receiver of message queue has been detached")));
 		return;
 	}
-	hash_seq_init(&scan_status, profile_hash);
-	while ((item = (ProfileItem *) hash_seq_search(&scan_status)) != NULL)
+
+	if (count == 0)
+		return;
+
+	hash_seq_init(&scan_status, htab);
+	while ((item = hash_seq_search(&scan_status)) != NULL)
 	{
-		mq_result = shm_mq_send_compat(mqh, sizeof(ProfileItem), item, false,
-									   true);
+		sent++;
+		mq_result = shm_mq_send_compat(mqh, item_size, item, false,
+									   (sent == count));
 		if (mq_result == SHM_MQ_DETACHED)
 		{
 			hash_seq_term(&scan_status);
@@ -280,6 +448,24 @@ send_profile(HTAB *profile_hash, shm_mq_handle *mqh)
 }
 
 /*
+ * Acknowledge a reset request by sending a zero-element response.
+ */
+static void
+send_empty(shm_mq_handle *mqh)
+{
+	Size		count = 0;
+	shm_mq_result mq_result;
+
+	mq_result = shm_mq_send_compat(mqh, sizeof(count), &count, false, true);
+	if (mq_result == SHM_MQ_DETACHED)
+	{
+		ereport(WARNING,
+				(errmsg("pg_wait_sampling collector: "
+						"receiver of message queue has been detached")));
+	}
+}
+
+/*
  * Make hash table for wait profile.
  */
 static HTAB *
@@ -287,6 +473,7 @@ make_profile_hash(void)
 {
 	HASHCTL		hash_ctl;
 
+	memset(&hash_ctl, 0, sizeof(hash_ctl));
 	if (pgws_profileQueries)
 		hash_ctl.keysize = offsetof(ProfileItem, count);
 	else
@@ -294,6 +481,36 @@ make_profile_hash(void)
 
 	hash_ctl.entrysize = sizeof(ProfileItem);
 	return hash_create("Waits profile hash", 1024, &hash_ctl,
+					   HASH_ELEM | HASH_BLOBS);
+}
+
+/*
+ * Make hash table for aggregated instance-level waits.
+ */
+static HTAB *
+make_instance_hash(void)
+{
+	HASHCTL		hash_ctl;
+
+	memset(&hash_ctl, 0, sizeof(hash_ctl));
+	hash_ctl.keysize = sizeof(uint32);
+	hash_ctl.entrysize = sizeof(InstanceItem);
+	return hash_create("Waits instance hash", 256, &hash_ctl,
+					   HASH_ELEM | HASH_BLOBS);
+}
+
+/*
+ * Make hash table for aggregated per-pid waits.
+ */
+static HTAB *
+make_pid_hash(void)
+{
+	HASHCTL		hash_ctl;
+
+	memset(&hash_ctl, 0, sizeof(hash_ctl));
+	hash_ctl.keysize = sizeof(PidKey);
+	hash_ctl.entrysize = sizeof(PidItem);
+	return hash_create("Waits pid hash", 1024, &hash_ctl,
 					   HASH_ELEM | HASH_BLOBS);
 }
 
@@ -338,6 +555,9 @@ void
 pgws_collector_main(Datum main_arg)
 {
 	HTAB	   *profile_hash = NULL;
+	HTAB	   *instance_hash = NULL;
+	HTAB	   *pid_hash = NULL;
+	ProcSlotTracker *slots = NULL;
 	History		observations;
 	MemoryContext old_context,
 				collector_context;
@@ -370,6 +590,8 @@ pgws_collector_main(Datum main_arg)
 	pgstat_report_appname("pg_wait_sampling collector");
 
 	profile_hash = make_profile_hash();
+	instance_hash = make_instance_hash();
+	pid_hash = make_pid_hash();
 	pgws_collector_hdr->latch = &MyProc->procLatch;
 
 	CurrentResourceOwner = ResourceOwnerCreate(NULL, "pg_wait_sampling collector");
@@ -377,6 +599,7 @@ pgws_collector_main(Datum main_arg)
 											  "pg_wait_sampling context", ALLOCSET_DEFAULT_SIZES);
 	old_context = MemoryContextSwitchTo(collector_context);
 	alloc_history(&observations, pgws_historySize);
+	slots = (ProcSlotTracker *) palloc0(sizeof(ProcSlotTracker) * ProcGlobal->allProcCount);
 	MemoryContextSwitchTo(old_context);
 
 	ereport(LOG, (errmsg("pg_wait_sampling collector started")));
@@ -399,6 +622,19 @@ pgws_collector_main(Datum main_arg)
 		{
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
+
+			/* Don't keep showing stale data once collection is disabled */
+			if (!pgws_collectInstance && hash_get_num_entries(instance_hash) > 0)
+			{
+				hash_destroy(instance_hash);
+				instance_hash = make_instance_hash();
+			}
+			if (!pgws_collectPid && hash_get_num_entries(pid_hash) > 0)
+			{
+				hash_destroy(pid_hash);
+				pid_hash = make_pid_hash();
+				reset_slot_trackers(slots);
+			}
 		}
 
 		/* Calculate time to next sample for history or profile */
@@ -415,8 +651,15 @@ pgws_collector_main(Datum main_arg)
 
 		if (write_history || write_profile)
 		{
+			/* Whole profile periods elapsed since the last profile sample */
+			uint64		sample_period_ms = time_elapsed_profile -
+				time_elapsed_profile % pgws_profilePeriod;
+
 			probe_waits(&observations, profile_hash,
-						write_history, write_profile, pgws_profilePid);
+						instance_hash, pid_hash,
+						slots, collector_context,
+						write_history, write_profile, pgws_profilePid,
+						sample_period_ms);
 			if (write_history)
 			{
 				while (time_elapsed_history >= pgws_historyPeriod)
@@ -473,6 +716,7 @@ pgws_collector_main(Datum main_arg)
 		{
 			LOCKTAG		tag;
 			SHMRequest	request;
+			shm_mq_result mq_result;
 
 			pgws_init_lock_tag(&tag, PGWS_COLLECTOR_LOCK);
 
@@ -480,46 +724,59 @@ pgws_collector_main(Datum main_arg)
 			request = pgws_collector_hdr->request;
 			pgws_collector_hdr->request = NO_REQUEST;
 
-			if (request == HISTORY_REQUEST || request == PROFILE_REQUEST)
+			shm_mq_set_sender(pgws_collector_mq, MyProc);
+			mqh = shm_mq_attach(pgws_collector_mq, NULL, NULL);
+			mq_result = shm_mq_wait_for_attach(mqh);
+			switch (mq_result)
 			{
-				shm_mq_result mq_result;
-
-				/* Send history or profile */
-				shm_mq_set_sender(pgws_collector_mq, MyProc);
-				mqh = shm_mq_attach(pgws_collector_mq, NULL, NULL);
-				mq_result = shm_mq_wait_for_attach(mqh);
-				switch (mq_result)
-				{
-					case SHM_MQ_SUCCESS:
-						switch (request)
-						{
-							case HISTORY_REQUEST:
-								send_history(&observations, mqh);
-								break;
-							case PROFILE_REQUEST:
-								send_profile(profile_hash, mqh);
-								break;
-							default:
-								Assert(false);
-						}
-						break;
-					case SHM_MQ_DETACHED:
-						ereport(WARNING,
-								(errmsg("pg_wait_sampling collector: "
-										"receiver of message queue have been "
-										"detached")));
-						break;
-					default:
-						Assert(false);
-				}
-				shm_mq_detach(mqh);
+				case SHM_MQ_SUCCESS:
+					switch (request)
+					{
+						case HISTORY_REQUEST:
+							send_history(&observations, mqh);
+							break;
+						case PROFILE_REQUEST:
+							send_htab(profile_hash, sizeof(ProfileItem), mqh);
+							break;
+						case INSTANCE_REQUEST:
+							send_htab(instance_hash, sizeof(InstanceItem), mqh);
+							break;
+						case PID_REQUEST:
+							LWLockAcquire(ProcArrayLock, LW_SHARED);
+							prune_disconnected_pids(pid_hash, slots);
+							LWLockRelease(ProcArrayLock);
+							send_htab(pid_hash, sizeof(PidItem), mqh);
+							break;
+						case PROFILE_RESET:
+							hash_destroy(profile_hash);
+							profile_hash = make_profile_hash();
+							send_empty(mqh);
+							break;
+						case INSTANCE_RESET:
+							hash_destroy(instance_hash);
+							instance_hash = make_instance_hash();
+							send_empty(mqh);
+							break;
+						case PID_RESET:
+							hash_destroy(pid_hash);
+							pid_hash = make_pid_hash();
+							reset_slot_trackers(slots);
+							send_empty(mqh);
+							break;
+						default:
+							Assert(false);
+					}
+					break;
+				case SHM_MQ_DETACHED:
+					ereport(WARNING,
+							(errmsg("pg_wait_sampling collector: "
+									"receiver of message queue have been "
+									"detached")));
+					break;
+				default:
+					Assert(false);
 			}
-			else if (request == PROFILE_RESET)
-			{
-				/* Reset profile hash */
-				hash_destroy(profile_hash);
-				profile_hash = make_profile_hash();
-			}
+			shm_mq_detach(mqh);
 			LockRelease(&tag, ExclusiveLock, false);
 		}
 	}
