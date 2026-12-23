@@ -132,6 +132,8 @@ int			pgws_profilePeriod = 10;
 bool		pgws_profilePid = true;
 int			pgws_profileQueries = PGWS_PROFILE_QUERIES_TOP;
 bool		pgws_sampleCpu = true;
+bool		pgws_collectInstance = true;
+bool		pgws_collectPid = true;
 
 #define pgws_enabled(level) \
 	((pgws_profileQueries == PGWS_PROFILE_QUERIES_ALL) || \
@@ -425,6 +427,28 @@ _PG_init(void)
 							 NULL,
 							 NULL);
 
+	DefineCustomBoolVariable("pg_wait_sampling.collect_instance",
+							 "Sets whether aggregated instance-level wait statistics should be collected.",
+							 NULL,
+							 &pgws_collectInstance,
+							 true,
+							 PGC_SIGHUP,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomBoolVariable("pg_wait_sampling.collect_pid",
+							 "Sets whether aggregated per-pid wait statistics should be collected.",
+							 NULL,
+							 &pgws_collectPid,
+							 true,
+							 PGC_SIGHUP,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
 #if PG_VERSION_NUM >= 150000
 	MarkGUCPrefixReserved("pg_wait_sampling");
 #endif
@@ -699,17 +723,22 @@ receive_array(SHMRequest request, Size item_size, Size *count)
 
 		memcpy(count, data, sizeof(*count));
 
-		result = palloc(item_size * (*count));
-		ptr = result;
-
-		for (i = 0; i < *count; i++)
+		if (*count == 0)
+			result = NULL;
+		else
 		{
-			res = shm_mq_receive(recv_mqh, &len, &data, false);
-			if (res != SHM_MQ_SUCCESS || len != item_size)
-				elog(ERROR, "error reading mq");
+			result = palloc(item_size * (*count));
+			ptr = (char *) result;
 
-			memcpy(ptr, data, item_size);
-			ptr += item_size;
+			for (i = 0; i < *count; i++)
+			{
+				res = shm_mq_receive(recv_mqh, &len, &data, false);
+				if (res != SHM_MQ_SUCCESS || len != item_size)
+					elog(ERROR, "error reading mq");
+
+				memcpy(ptr, data, item_size);
+				ptr += item_size;
+			}
 		}
 	}
 	PG_END_ENSURE_ERROR_CLEANUP(pgws_cleanup_callback, 0);
@@ -818,37 +847,217 @@ pg_wait_sampling_get_profile(PG_FUNCTION_ARGS)
 	}
 }
 
+static void
+send_reset_request(SHMRequest request)
+{
+	Size		count = 0;
+
+	check_shmem();
+	(void) receive_array(request, sizeof(char), &count);
+}
+
 PG_FUNCTION_INFO_V1(pg_wait_sampling_reset_profile);
 Datum
 pg_wait_sampling_reset_profile(PG_FUNCTION_ARGS)
 {
-	LOCKTAG		collectorTag;
+	send_reset_request(PROFILE_RESET);
+	PG_RETURN_VOID();
+}
+
+typedef struct
+{
+	Size		count;
+	InstanceItem *items;
+} InstanceProfile;
+
+PG_FUNCTION_INFO_V1(pg_wait_sampling_get_instance);
+Datum
+pg_wait_sampling_get_instance(PG_FUNCTION_ARGS)
+{
+	InstanceProfile *instance;
+	FuncCallContext *funcctx;
 
 	check_shmem();
 
-	/* Check that the collector was started to avoid NULL pointer dereference */
-	if (!pgws_collector_hdr->latch)
-		ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
-						errmsg("pg_wait_sampling collector wasn't started")));
+	if (SRF_IS_FIRSTCALL())
+	{
+		MemoryContext oldcontext;
+		TupleDesc	tupdesc;
 
-	/* Check that the collector exists to avoid setting pgws_collector_hdr->request */
-	if (pgws_collector_hdr->latch->owner_pid == 0)
-		ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
-						errmsg("pg_wait_sampling collector doesn't exist")));
+		funcctx = SRF_FIRSTCALL_INIT();
+		oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
 
-	pgws_init_lock_tag(&queueTag, PGWS_QUEUE_LOCK);
+		instance = (InstanceProfile *) palloc0(sizeof(InstanceProfile));
+		instance->items = (InstanceItem *) receive_array(INSTANCE_REQUEST,
+														 sizeof(InstanceItem),
+														 &instance->count);
 
-	LockAcquire(&queueTag, ExclusiveLock, false, false);
+		funcctx->user_fctx = instance;
+		funcctx->max_calls = instance->count;
 
-	pgws_init_lock_tag(&collectorTag, PGWS_COLLECTOR_LOCK);
-	LockAcquire(&collectorTag, ExclusiveLock, false, false);
-	pgws_collector_hdr->request = PROFILE_RESET;
-	LockRelease(&collectorTag, ExclusiveLock, false);
+		tupdesc = CreateTemplateTupleDesc(4);
+		TupleDescInitEntry(tupdesc, (AttrNumber) 1, "event_type",
+						   TEXTOID, -1, 0);
+		TupleDescInitEntry(tupdesc, (AttrNumber) 2, "event",
+						   TEXTOID, -1, 0);
+		TupleDescInitEntry(tupdesc, (AttrNumber) 3, "count",
+						   INT8OID, -1, 0);
+		TupleDescInitEntry(tupdesc, (AttrNumber) 4, "est_wait_time_ms",
+						   INT8OID, -1, 0);
+#if PG_VERSION_NUM >= 190000
+		TupleDescFinalize(tupdesc);
+#endif
+		funcctx->tuple_desc = BlessTupleDesc(tupdesc);
 
-	SetLatch(pgws_collector_hdr->latch);
+		MemoryContextSwitchTo(oldcontext);
+	}
 
-	LockRelease(&queueTag, ExclusiveLock, false);
+	funcctx = SRF_PERCALL_SETUP();
+	instance = (InstanceProfile *) funcctx->user_fctx;
 
+	if (funcctx->call_cntr < funcctx->max_calls)
+	{
+		Datum		values[4];
+		bool		nulls[4];
+		HeapTuple	tuple;
+		InstanceItem *item;
+		const char *event_type,
+				   *event;
+
+		item = &instance->items[funcctx->call_cntr];
+
+		MemSet(values, 0, sizeof(values));
+		MemSet(nulls, 0, sizeof(nulls));
+
+		event_type = pgstat_get_wait_event_type(item->wait_event_info);
+		event = pgstat_get_wait_event(item->wait_event_info);
+		if (event_type)
+			values[0] = PointerGetDatum(cstring_to_text(event_type));
+		else
+			nulls[0] = true;
+		if (event)
+			values[1] = PointerGetDatum(cstring_to_text(event));
+		else
+			nulls[1] = true;
+
+		values[2] = UInt64GetDatum(item->count);
+		values[3] = UInt64GetDatum(item->est_wait_time_ms);
+
+		tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);
+
+		SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tuple));
+	}
+	else
+	{
+		SRF_RETURN_DONE(funcctx);
+	}
+}
+
+PG_FUNCTION_INFO_V1(pg_wait_sampling_reset_instance);
+Datum
+pg_wait_sampling_reset_instance(PG_FUNCTION_ARGS)
+{
+	send_reset_request(INSTANCE_RESET);
+	PG_RETURN_VOID();
+}
+
+typedef struct
+{
+	Size		count;
+	PidItem	   *items;
+} PidProfile;
+
+PG_FUNCTION_INFO_V1(pg_wait_sampling_get_pid);
+Datum
+pg_wait_sampling_get_pid(PG_FUNCTION_ARGS)
+{
+	PidProfile *pid_profile;
+	FuncCallContext *funcctx;
+
+	check_shmem();
+
+	if (SRF_IS_FIRSTCALL())
+	{
+		MemoryContext oldcontext;
+		TupleDesc	tupdesc;
+
+		funcctx = SRF_FIRSTCALL_INIT();
+		oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+
+		pid_profile = (PidProfile *) palloc0(sizeof(PidProfile));
+		pid_profile->items = (PidItem *) receive_array(PID_REQUEST,
+													   sizeof(PidItem),
+													   &pid_profile->count);
+
+		funcctx->user_fctx = pid_profile;
+		funcctx->max_calls = pid_profile->count;
+
+		tupdesc = CreateTemplateTupleDesc(5);
+		TupleDescInitEntry(tupdesc, (AttrNumber) 1, "pid",
+						   INT4OID, -1, 0);
+		TupleDescInitEntry(tupdesc, (AttrNumber) 2, "event_type",
+						   TEXTOID, -1, 0);
+		TupleDescInitEntry(tupdesc, (AttrNumber) 3, "event",
+						   TEXTOID, -1, 0);
+		TupleDescInitEntry(tupdesc, (AttrNumber) 4, "count",
+						   INT8OID, -1, 0);
+		TupleDescInitEntry(tupdesc, (AttrNumber) 5, "est_wait_time_ms",
+						   INT8OID, -1, 0);
+#if PG_VERSION_NUM >= 190000
+		TupleDescFinalize(tupdesc);
+#endif
+		funcctx->tuple_desc = BlessTupleDesc(tupdesc);
+
+		MemoryContextSwitchTo(oldcontext);
+	}
+
+	funcctx = SRF_PERCALL_SETUP();
+	pid_profile = (PidProfile *) funcctx->user_fctx;
+
+	if (funcctx->call_cntr < funcctx->max_calls)
+	{
+		Datum		values[5];
+		bool		nulls[5];
+		HeapTuple	tuple;
+		PidItem	   *item;
+		const char *event_type,
+				   *event;
+
+		item = &pid_profile->items[funcctx->call_cntr];
+
+		MemSet(values, 0, sizeof(values));
+		MemSet(nulls, 0, sizeof(nulls));
+
+		event_type = pgstat_get_wait_event_type(item->key.wait_event_info);
+		event = pgstat_get_wait_event(item->key.wait_event_info);
+		values[0] = Int32GetDatum(item->key.pid);
+		if (event_type)
+			values[1] = PointerGetDatum(cstring_to_text(event_type));
+		else
+			nulls[1] = true;
+		if (event)
+			values[2] = PointerGetDatum(cstring_to_text(event));
+		else
+			nulls[2] = true;
+
+		values[3] = UInt64GetDatum(item->count);
+		values[4] = UInt64GetDatum(item->est_wait_time_ms);
+
+		tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);
+
+		SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tuple));
+	}
+	else
+	{
+		SRF_RETURN_DONE(funcctx);
+	}
+}
+
+PG_FUNCTION_INFO_V1(pg_wait_sampling_reset_pid);
+Datum
+pg_wait_sampling_reset_pid(PG_FUNCTION_ARGS)
+{
+	send_reset_request(PID_RESET);
 	PG_RETURN_VOID();
 }
 
